@@ -42,4 +42,6 @@ test "exported buffer sizes match dual-math geometry" {
     assert(badapple.fourier.bf_dst_rows() == 56u32)
     assert(badapple.fourier.bf_dst_cols() == 96u32)
     assert(badapple.fourier.bf_dst_out_bytes() == 21504u32)
+    assert(badapple.fourier.bf_part_count() == 3200u32)
+    assert(badapple.fourier.bf_part_bytes() == 76800u32)
 }

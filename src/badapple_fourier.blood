@@ -30,6 +30,12 @@ pub const DST_LUT_BYTES: u64 = 22528u64     // (40 * 96 + 32 * 56) * 4
 pub const DST_SCRATCH_BYTES: u64 = 12288u64 // 32 * 96 * 4
 pub const DST_OUT_BYTES: u64 = 21504u64     // 56 * 96 * 4
 
+// ENGINE 3: 3,200-Particle Fluid & Contour Physics driven by BOTH 1D Fourier + 2D DST!
+// Layout: [3200 * 6] f32 = 76,800 bytes: (x, y, vx, vy, energy, signed_size) -> zero-copy WebGL2 VBO!
+pub const PART_COUNT: u64 = 3200u64
+pub const PART_STRIDE_BYTES: u64 = 24u64
+pub const PART_BYTES: u64 = 76800u64
+
 @inline
 @budget(max_heap_allocs: 0)
 priv fn rd_u32(b: [u8], off: u64) -> u32 {
@@ -105,6 +111,12 @@ pub fn bf_dst_scratch_bytes() -> u32 { DST_SCRATCH_BYTES.to_u32() }
 
 @export("bf_dst_out_bytes")
 pub fn bf_dst_out_bytes() -> u32 { DST_OUT_BYTES.to_u32() }
+
+@export("bf_part_count")
+pub fn bf_part_count() -> u32 { PART_COUNT.to_u32() }
+
+@export("bf_part_bytes")
+pub fn bf_part_bytes() -> u32 { PART_BYTES.to_u32() }
 
 /// Validates BF01 Fourier stream and returns `(fps << 32) | frame_count`, or `0` on error.
 @export("bf_inspect")
@@ -387,6 +399,209 @@ pub fn bf_dst_eval_surface(
     (bg_white << 32u64) | used_modes
 }
 
+@inline
+@budget(max_heap_allocs: 0)
+priv fn xorshift32(s: u32) -> u32 {
+    let x = if s == 0u32 { 0xBA01_2026u32 } else { s }
+    let x1 = x ^ (x << 13u32)
+    let x2 = x1 ^ (x1 >> 17u32)
+    x2 ^ (x2 << 5u32)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn sample_dst_clamped(dst_field: [u8], col_i: i32, row_i: i32) -> f32 {
+    let c = if col_i < 0 { 0u64 } else if col_i >= DST_COLS.to_i32() { DST_COLS - 1u64 } else { col_i.to_u64() }
+    let r = if row_i < 0 { 0u64 } else if row_i >= DST_ROWS.to_i32() { DST_ROWS - 1u64 } else { row_i.to_u64() }
+    rd_f32(dst_field, (r * DST_COLS + c) * 4u64)
+}
+
+/// Initializes all 3,200 physical particles cleanly along the initial Fourier contour.
+@export("bf_init_particles")
+@budget(max_heap_allocs: 0)
+pub fn bf_init_particles(
+    pts: [u8],
+    n_contours_u32: u32,
+    mut parts: [u8],
+) -> u32 {
+    if parts.len() < PART_BYTES || pts.len() < OUT_PTS_BYTES { return 0u32 }
+    let nc = if n_contours_u32.to_u64() > MAX_CONTOURS { MAX_CONTOURS } else { n_contours_u32.to_u64() }
+    let rng: u32 = 0xBA01_2026u32
+    for i in 0..PART_COUNT {
+        rng = xorshift32(rng)
+        let r0 = (rng & 0xFFFFu32).to_f32() / 65535.0
+        rng = xorshift32(rng)
+        let r1 = (rng & 0xFFFFu32).to_f32() / 65535.0
+        let x: f32 = (r0 - 0.5) * 1.8
+        let y: f32 = (r1 - 0.5) * 1.3
+        if nc > 0u64 {
+            let c_idx = if nc <= 1u64 || (i % 8u64) != 0u64 { 0u64 } else { 1u64 + ((i / 8u64) % (nc - 1u64)) }
+            let s_idx = (rng.to_u64()) % CURVE_SAMPLES
+            let idx = c_idx * CURVE_SAMPLES + s_idx
+            x = rd_f32(pts, idx * 8u64) + (r0 - 0.5) * 0.04
+            y = rd_f32(pts, idx * 8u64 + 4u64) + (r1 - 0.5) * 0.04
+        }
+        let off = i * PART_STRIDE_BYTES
+        wr_f32(mut parts, off, x)
+        wr_f32(mut parts, off + 4u64, y)
+        wr_f32(mut parts, off + 8u64, (r0 - 0.5) * 0.004)
+        wr_f32(mut parts, off + 12u64, (r1 - 0.5) * 0.004)
+        wr_f32(mut parts, off + 16u64, 0.35 + r0 * 0.65)
+        let sz = 0.85 + r1 * 1.55
+        let signed_sz = if (i & 3u64) == 0u64 { sz } else { -sz }
+        wr_f32(mut parts, off + 20u64, signed_sz)
+    }
+    PART_COUNT.to_u32()
+}
+
+/// Steps all 3,200 physical particles in pure Blood WASM using BOTH mathematical engines:
+///   - Engine 1 (BF01 1D Fourier): orbital contour spring & kinetic edge shedding
+///   - Engine 2 (BS01 2D DST): real ∇Φ gradient attraction + divergence-free curl vortex flow
+///   - Physical stage floor bounce at y = 0.750 & bass-drop radial acoustic impulse
+@export("bf_step_particles")
+@budget(max_heap_allocs: 0)
+pub fn bf_step_particles(
+    pts: [u8],
+    n_contours_u32: u32,
+    dst_field: [u8],
+    mut parts: [u8],
+    dt: f32,
+    bass: f32,
+    kick: f32,
+    tick: u32,
+) -> u32 {
+    if parts.len() < PART_BYTES || pts.len() < OUT_PTS_BYTES || dst_field.len() < DST_OUT_BYTES {
+        return 0u32
+    }
+    let nc = if n_contours_u32.to_u64() > MAX_CONTOURS { MAX_CONTOURS } else { n_contours_u32.to_u64() }
+    let total_pts = nc * CURVE_SAMPLES
+    let step_dt = if dt < 0.2 { 0.2 } else if dt > 2.0 { 2.0 } else { dt }
+    let rng: u32 = xorshift32(tick ^ 0x9E37_79B9u32)
+    let orb_shift = (tick.to_u64() * 3u64)
+
+    for i in 0..PART_COUNT {
+        let off = i * PART_STRIDE_BYTES
+        let x = rd_f32(parts, off)
+        let y = rd_f32(parts, off + 4u64)
+        let vx = rd_f32(parts, off + 8u64)
+        let vy = rd_f32(parts, off + 12u64)
+        let en = rd_f32(parts, off + 16u64)
+        let sz = rd_f32(parts, off + 20u64)
+
+        // Sample Engine 2 (2D DST) field Φ(x, y) & finite-difference gradient ∇Φ
+        let u_grid = (x + 1.0) * 0.5 * (DST_COLS - 1u64).to_f32()
+        let v_grid = (y + 0.75) * (1.0 / 1.5) * (DST_ROWS - 1u64).to_f32()
+        let ci = u_grid.to_i32()
+        let ri = v_grid.to_i32()
+        let phi = sample_dst_clamped(dst_field, ci, ri)
+        let gx = (sample_dst_clamped(dst_field, ci + 1, ri) - sample_dst_clamped(dst_field, ci - 1, ri)) * 0.5
+        let gy = (sample_dst_clamped(dst_field, ci, ri + 1) - sample_dst_clamped(dst_field, ci, ri - 1)) * 0.5
+
+        // Divergence-free curl from the real 2D Sine standing-wave field: (-∂yΦ, +∂xΦ)
+        let curl_gain = 0.011 + bass * 0.016
+        let ax: f32 = -gy * curl_gain
+        let ay: f32 = gx * curl_gain - 0.00016
+
+        if i < 1920u64 && total_pts > 0u64 {
+            // STREAM A (60%): 1D Complex Fourier Contour Orbital Particles
+            // Perimeter-balanced weighting: ~88% on hero contour 0, ~12% on inner/secondary contours!
+            let c_idx = if nc <= 1u64 || (i % 8u64) != 0u64 { 0u64 } else { 1u64 + ((i / 8u64) % (nc - 1u64)) }
+            let s_idx = (i * 11u64 + orb_shift) % CURVE_SAMPLES
+            let slot = c_idx * CURVE_SAMPLES + s_idx
+            let tx = rd_f32(pts, slot * 8u64)
+            let ty = rd_f32(pts, slot * 8u64 + 4u64)
+            let dx = tx - x
+            let dy = ty - y
+            let d2 = dx * dx + dy * dy
+            if d2 > 0.36 {
+                // Smoothly respawn near contour on big scene jumps instead of ugly straight lines
+                rng = xorshift32(rng)
+                let rx = ((rng & 0xFFu32).to_f32() / 255.0 - 0.5) * 0.035
+                let ry = (((rng >> 8u32) & 0xFFu32).to_f32() / 255.0 - 0.5) * 0.035
+                x = tx + rx
+                y = ty + ry
+                vx = rx * 0.4
+                vy = ry * 0.4
+                en = 0.85
+            } else {
+                let k_spr: f32 = 0.052 + bass * 0.018
+                ax = ax + dx * k_spr
+                ay = ay + dy * k_spr
+            }
+            // Bass-drop radial acoustic kick!
+            if kick > 0.05 {
+                let norm_len = std.f32.sqrt(x * x + y * y + 0.04)
+                ax = ax + (x / norm_len) * kick * 0.018
+                ay = ay + (y / norm_len) * kick * 0.018
+            }
+            vx = (vx + ax * step_dt) * 0.86
+            vy = (vy + ay * step_dt) * 0.86
+            x = x + vx * step_dt
+            y = y + vy * step_dt
+            let spd = std.f32.sqrt(vx * vx + vy * vy)
+            let target_en = 0.28 + spd * 24.0 + bass * 0.35
+            let clamped_en = if target_en > 1.0 { 1.0 } else { target_en }
+            en = en * 0.82 + clamped_en * 0.18
+        } else {
+            // STREAM B (40%): Free-Flowing 2D Sine Field Swirl & Embers
+            // Attracted gently into 2D DST standing-wave crests + swirling eddies + drifting ash!
+            let attract: f32 = if phi < 0.35 { 0.016 } else { 0.004 }
+            ax = ax + gx * attract
+            ay = ay + gy * attract
+            if kick > 0.05 {
+                rng = xorshift32(rng)
+                let ang = (rng & 0x3FFu32).to_f32() * (TAU / 1024.0)
+                ax = ax + std.f32.cos(ang) * kick * 0.022
+                ay = ay + std.f32.sin(ang) * kick * 0.022
+            }
+            vx = (vx + ax * step_dt) * 0.945
+            vy = (vy + ay * step_dt) * 0.945
+            x = x + vx * step_dt
+            y = y + vy * step_dt
+            en = en - (0.0055 + (if phi < 0.15 { 0.008 } else { 0.0 })) * step_dt
+
+            let out_of_bounds = x < -1.01 || x > 1.01 || y < -0.76 || y > 0.76
+            if en <= 0.03 || out_of_bounds {
+                rng = xorshift32(rng)
+                let jx = ((rng & 0xFFu32).to_f32() / 255.0 - 0.5) * 0.03
+                let jy = (((rng >> 8u32) & 0xFFu32).to_f32() / 255.0 - 0.5) * 0.03
+                if total_pts > 0u64 {
+                    let c_idx = if nc <= 1u64 || (i % 8u64) != 0u64 { 0u64 } else { 1u64 + ((i / 8u64) % (nc - 1u64)) }
+                    let s_idx = (rng.to_u64() + i * 7u64) % CURVE_SAMPLES
+                    let idx = c_idx * CURVE_SAMPLES + s_idx
+                    x = rd_f32(pts, idx * 8u64) + jx
+                    y = rd_f32(pts, idx * 8u64 + 4u64) + jy
+                } else {
+                    x = jx * 16.0
+                    y = jy * 12.0
+                }
+                vx = jx * 0.35 - gy * 0.015
+                vy = jy * 0.35 + gx * 0.015 - 0.003
+                en = 0.72 + ((rng >> 16u32) & 0xFFu32).to_f32() / 900.0
+            }
+        }
+
+        // Physical confinement inside the architectural 4:3 gallery monolith + glossy floor bounce!
+        if y > 0.750 {
+            y = 0.750
+            vy = if vy > 0.0 { -vy * 0.42 } else { vy }
+            vx = vx * 0.85
+        }
+        if y < -0.748 {
+            y = -0.748
+            vy = if vy < 0.0 { -vy * 0.35 } else { vy }
+        }
+
+        wr_f32(mut parts, off, x)
+        wr_f32(mut parts, off + 4u64, y)
+        wr_f32(mut parts, off + 8u64, vx)
+        wr_f32(mut parts, off + 12u64, vy)
+        wr_f32(mut parts, off + 16u64, en)
+        wr_f32(mut parts, off + 20u64, sz)
+    }
+    PART_COUNT.to_u32()
+}
+
 @export("bf_root")
 pub fn root(flag: u32) -> u32 {
     if flag == 0xBF01_2026u32 {
@@ -396,6 +611,7 @@ pub fn root(flag: u32) -> u32 {
         let lut: [u8; 1] = [0u8]
         let scr: [u8; 1] = [0u8]
         let fld: [u8; 1] = [0u8]
+        let prt: [u8; 1] = [0u8]
         let _ = bf_curve_samples()
         let _ = bf_max_harmonics()
         let _ = bf_pts_bytes()
@@ -405,12 +621,16 @@ pub fn root(flag: u32) -> u32 {
         let _ = bf_dst_lut_bytes()
         let _ = bf_dst_scratch_bytes()
         let _ = bf_dst_out_bytes()
+        let _ = bf_part_count()
+        let _ = bf_part_bytes()
         let _ = bf_inspect(one)
         let _ = bf_eval_contours(one, mut pts, 0u32, 96u32)
         let _ = bf_eval_harmonics(one, mut wav, 0u32)
         let _ = bf_dst_init_lut(mut lut)
         let _ = bf_dst_inspect(one)
         let _ = bf_dst_eval_surface(one, lut, mut scr, mut fld, 0u32, 72u32)
+        let _ = bf_init_particles(pts, 0u32, mut prt)
+        let _ = bf_step_particles(pts, 0u32, fld, mut prt, 1.0, 0.0, 0.0, 1u32)
     }
     0xBF01_2026u32
 }

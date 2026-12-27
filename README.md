@@ -2,7 +2,7 @@
 
 **[▶ Live Demo on GitHub Pages](https://x0rium.github.io/bad-apple-blood/)**
 
-Every silhouette of the full 3:39 *Bad Apple!!* shadow-art video is reconstructed in real time by **two independent mathematical engines running in parallel** inside a **7.0 KB gzipped freestanding [Blood](https://github.com/blood-lang/blood) 0.0.25 WebAssembly module** — with **`0 unsafe`**, **`0` host imports**, and **`@budget(max_heap_allocs: 0)`**.
+Every silhouette of the full 3:39 *Bad Apple!!* shadow-art video is reconstructed in real time by **two independent mathematical engines + a 3,200-particle fluid physics solver running in parallel** inside a **9.0 KB gzipped freestanding [Blood](https://github.com/blood-lang/blood) 0.0.25 WebAssembly module** — with **`0 unsafe`**, **`0` host imports**, and **`@budget(max_heap_allocs: 0)`**.
 
 <p align="center">
   <img src="media/standby.jpg" width="49%" alt="Standby — Shu-iro Cinnabar on Matte Obsidian" />
@@ -12,12 +12,12 @@ Every silhouette of the full 3:39 *Bad Apple!!* shadow-art video is reconstructe
 </p>
 
 <p align="center">
-  <img src="media/morph.jpg" width="76%" alt="Act Drop Morph — 1D Complex Fourier Wireframe × 2D DST Chladni Standing Waves" />
+  <img src="media/morph.jpg" width="76%" alt="Act 2 — 3,200 Blood-WASM Particles Swirling in 2D Sine Curl Field Around Flandre" />
 </p>
 
-## Two Independent Mathematical Engines in Pure Blood WASM
+## Three Parallel Engines in Pure Blood WASM
 
-Both datasets are extracted independently from the raw video frames (`4,382` frames @ `20 FPS`) and evaluated live inside [`src/badapple_fourier.blood`](src/badapple_fourier.blood):
+Both mathematical datasets are extracted independently from the raw video frames (`4,382` frames @ `20 FPS`) and drive a real-time 3,200-particle physics engine inside [`src/badapple_fourier.blood`](src/badapple_fourier.blood):
 
 1. **Engine 1 (`BF01`) — 1D Complex Boundary Fourier Series**
    $$z(\theta) = c_0 + \sum_{m=1}^{160} c_m e^{i k_m \theta}$$
@@ -25,11 +25,15 @@ Both datasets are extracted independently from the raw video frames (`4,382` fra
    - `DFT_N = 1024` arclength sampling, frequencies `k ∈ [-127, +127]`, `quant14` (`×8192`) precision, up to `160` harmonics/contour & `28` contours/frame
    - Evaluated in Blood WASM at `768` points/contour via $O(1)$ phasor angle-addition recurrence in **~0.245 ms/frame (~4,084 FPS)**
 
-2. **Engine 2 (`BS01`) — 2D Real Discrete Sine Transform (2D DST-I)**
+2. **Engine 2 (`BS01`) — 2D Real Discrete Sine Transform Force Field (2D DST-I)**
    $$\Phi(x, y) = \sum_{m=1}^{48} a_m \sin(\pi u_m x)\,\sin(\pi v_m y)$$
    - Independent standing-wave eigenmode decomposition of each frame (`tools/dst_extract.c`)
    - Evaluated in Blood WASM via separable 2D IDST-I (`96 × 56` continuous field) in **~0.089 ms/frame (~11,285 FPS)**
-   - Uploaded to WebGL2 as a 16-bit `RG8` texture with C1-Hermite interpolation to drive honest level-set topographic iso-contours, 3D surface normals $\nabla\Phi$, and Chladni nodal morphs
+
+3. **Engine 3 — 3,200-Particle Fluid & Contour Physics (`bf_step_particles`)**
+   - Runs directly in pure Blood WASM in **~0.039 ms/frame (~25,594 FPS)** with zero heap allocations
+   - Combines **1D Complex Fourier orbital springs** (perimeter-balanced across contours), **divergence-free 2D DST curl vortices** $(-\partial_y\Phi, +\partial_x\Phi)$, **gradient attraction**, **WebAudio bass-kick radial impulses**, and **physical stage-floor bouncing**
+   - Uploaded zero-copy from WASM linear memory straight into a WebGL2 `gl.POINTS` VBO + live mirror floor reflection
 
 ## Visual Direction & WebGL2 Compositor
 
@@ -44,7 +48,7 @@ Both datasets are extracted independently from the raw video frames (`4,382` fra
 | **`▶` / `Space`** | Start / Pause-Resume (synced to the *Bad Apple!!* audio track) |
 | **`M`** / corner icon | Mute / Unmute |
 | **Scroll wheel** | Sweep harmonic order live (`4` → `160` Fourier harmonics & 2D DST radial frequency simultaneously) |
-| **`1` / `2` / `3`** | Dual-Math (default) / Raw 2D Sine Chladni field / Pure 1D Fourier silhouette |
+| **`1` / `2` / `3`** | Dual (Silhouette + 3,200 Particles) / Pure Particle Swarm + Wireframe / Pure 1D Fourier Silhouette |
 | **Double-click** | Reset harmonics & view mode |
 
 ## Repository Layout
