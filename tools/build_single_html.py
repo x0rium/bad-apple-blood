@@ -392,13 +392,14 @@ if (gl) {{
       vUv = vec2(sx / uRes.x, syScr / uRes.y);
 
       float spd = length(aVel);
+      float lifeBell = sin(clamp(aEnergy, 0.0, 1.0) * 3.14159265);
       float baseSz = abs(aSignedSize);
-      float ptSz = baseSz * (1.25 + aEnergy * 1.15 + spd * 22.0 + uBass * 0.65 + uMorph * 0.55) * p * uDpr;
-      gl_PointSize = clamp(ptSz, 1.2 * uDpr, 11.0 * uDpr);
+      float ptSz = baseSz * (1.10 + lifeBell * 0.95 + spd * 26.0 + uBass * 0.55 + uMorph * 0.45) * p * uDpr;
+      gl_PointSize = clamp(ptSz, 1.0 * uDpr, 9.0 * uDpr);
 
-      vEnergy = clamp(aEnergy + spd * 14.0, 0.0, 1.3);
+      vEnergy = clamp(lifeBell * (0.75 + spd * 24.0 + uBass * 0.35), 0.0, 1.25);
       vKind = aSignedSize > 0.0 ? 1.0 : 0.0;
-      vFade = fade;
+      vFade = fade * lifeBell;
     }}`;
 
   const pFsSrc = `#version 300 es
@@ -432,14 +433,14 @@ if (gl) {{
       }}
 
       if (uInvert > 0.5) {{
-        // Light Washi Paper: crisp calligraphic sumi-ink & vermilion/indigo micro-particles!
-        vec3 inkCol = mix(vec3(0.05, 0.048, 0.065), uAccent * 0.92, vKind * 0.85 + clamp(vEnergy - 0.5, 0.0, 0.5));
-        float alpha = clamp(core * 0.72 + halo * 0.18, 0.0, 0.85) * clamp(vEnergy, 0.25, 1.0) * fade;
+        // Light Washi Paper: delicate calligraphic sumi-ink & vermilion/indigo micro-particles!
+        vec3 inkCol = mix(vec3(0.05, 0.048, 0.065), uAccent * 0.92, vKind * 0.85);
+        float alpha = clamp(core * 0.68 + halo * 0.14, 0.0, 0.78) * fade;
         fragColor = vec4(inkCol, alpha);
       }} else {{
         // Dark Obsidian Stage (Additive): incandescent stardust, embers & molten gold leaf!
-        vec3 baseCol = mix(uAccent, uMetal, (1.0 - vKind) * 0.58 + clamp((vEnergy - 0.55) * 0.75, 0.0, 0.65));
-        float alpha = shape * (0.28 + vEnergy * 0.48) * fade;
+        vec3 baseCol = mix(uAccent, uMetal, (1.0 - vKind) * 0.52 + clamp((vEnergy - 0.55) * 0.75, 0.0, 0.60));
+        float alpha = shape * (0.24 + vEnergy * 0.44) * fade;
         fragColor = vec4(baseCol * alpha, alpha);
       }}
     }}`;
