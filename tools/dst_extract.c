@@ -9,7 +9,7 @@
 //   Offset table: (nframes + 1) * u32
 //   Per frame:
 //     flags_count (u8): bit 7 = bg_white (1 = inverted frame encoded), bits 0..6 = M (0..127)
-//     scale_f16_or_u16 (u16): max_abs * 1024.0 (so amp_i8 in [-127..127] scales accurately!)
+//     scale_u16 (u16): max_abs * 4096.0 (so amp_i8 in [-127..127] scales accurately!)
 //     u[M] (u8 each, 1..MAX_U)
 //     v[M] (u8 each, 1..MAX_V)
 //     a[M] (i8 each, -127..127)
@@ -20,11 +20,25 @@
 #include <string.h>
 #include <math.h>
 
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 #define W 80
 #define H 60
 #define MAX_U 40
 #define MAX_V 32
-#define MAX_M 80
+#define MAX_M 48
+
+static void wr_u32(FILE *f, uint32_t v) {
+    uint8_t b[4] = {
+        (uint8_t)(v & 0xFFu),
+        (uint8_t)((v >> 8) & 0xFFu),
+        (uint8_t)((v >> 16) & 0xFFu),
+        (uint8_t)((v >> 24) & 0xFFu)
+    };
+    fwrite(b, 1, 4, f);
+}
 
 typedef struct {
     uint8_t u;
@@ -47,15 +61,26 @@ int main(int argc, char **argv) {
         return 1;
     }
     const char *in_path = argv[1];
-    uint32_t fps = (uint32_t)atoi(argv[2]);
+    int fps_i = atoi(argv[2]);
+    if (fps_i <= 0) {
+        fprintf(stderr, "Error: fps must be > 0\n");
+        return 1;
+    }
+    uint32_t fps = (uint32_t)fps_i;
     const char *out_path = argv[3];
     int max_m = (argc >= 5) ? atoi(argv[4]) : MAX_M;
+    if (max_m < 1) max_m = 1;
     if (max_m > 127) max_m = 127;
 
     FILE *fin = fopen(in_path, "rb");
     if (!fin) { perror("fopen in"); return 1; }
-    fseek(fin, 0, SEEK_END);
+    if (fseek(fin, 0, SEEK_END) != 0) { perror("fseek"); fclose(fin); return 1; }
     long fsize = ftell(fin);
+    if (fsize < (long)(W * H)) {
+        fprintf(stderr, "Error: input file too small or non-seekable (%ld bytes)\n", fsize);
+        fclose(fin);
+        return 1;
+    }
     fseek(fin, 0, SEEK_SET);
     uint32_t nframes = (uint32_t)(fsize / (W * H));
     fprintf(stderr, "BS01 extractor: %u frames (%dx%d), basis %dx%d, top %d 2D sine modes\n",
@@ -83,9 +108,16 @@ int main(int argc, char **argv) {
         }
     }
 
-    uint32_t *offsets = (uint32_t *)malloc((nframes + 1) * sizeof(uint32_t));
-    size_t cap = (size_t)nframes * (3 + max_m * 3) + 1024;
+    uint32_t *offsets = (uint32_t *)calloc((size_t)nframes + 1u, sizeof(uint32_t));
+    size_t cap = (size_t)nframes * (3u + (size_t)max_m * 3u) + 1024u;
     uint8_t *payload = (uint8_t *)malloc(cap);
+    if (!offsets || !payload) {
+        fprintf(stderr, "Error: out of memory allocating buffers\n");
+        free(offsets);
+        free(payload);
+        fclose(fin);
+        return 1;
+    }
     size_t plen = 0;
 
     uint8_t frame[W * H];
@@ -96,21 +128,23 @@ int main(int argc, char **argv) {
     double sum_iou = 0.0;
     int valid_frames = 0;
     size_t total_modes = 0;
+    uint32_t actual_frames = 0;
 
     for (uint32_t fi = 0; fi < nframes; fi++) {
         if (fread(frame, 1, W * H, fin) != W * H) break;
-        offsets[fi] = (uint32_t)plen;
+        offsets[actual_frames] = (uint32_t)plen;
+        actual_frames++;
 
-        // Detect border polarity (same rule as visual presentation: encode the foreground silhouette!)
+        // Detect border polarity (matches fourier_extract.c >= 128 threshold)
         int border_white = 0, border_cnt = 0;
         for (int x = 0; x < W; x++) {
-            if (frame[x] > 128) border_white++;
-            if (frame[(H - 1) * W + x] > 128) border_white++;
+            if (frame[x] >= 128) border_white++;
+            if (frame[(H - 1) * W + x] >= 128) border_white++;
             border_cnt += 2;
         }
         for (int y = 0; y < H; y++) {
-            if (frame[y * W] > 128) border_white++;
-            if (frame[y * W + (W - 1)] > 128) border_white++;
+            if (frame[y * W] >= 128) border_white++;
+            if (frame[y * W + (W - 1)] >= 128) border_white++;
             border_cnt += 2;
         }
         int bg_white = (border_white * 2 > border_cnt) ? 1 : 0;
@@ -224,26 +258,32 @@ int main(int argc, char **argv) {
             if (uni > 0) { sum_iou += (double)inter / (double)uni; valid_frames++; }
         }
     }
-    offsets[nframes] = (uint32_t)plen;
+    offsets[actual_frames] = (uint32_t)plen;
     fclose(fin);
+    if (actual_frames == 0) {
+        fprintf(stderr, "Error: no complete frames read\n");
+        free(offsets);
+        free(payload);
+        return 1;
+    }
 
-    uint32_t header_and_tbl = 16 + (nframes + 1) * 4;
-    for (uint32_t i = 0; i <= nframes; i++) offsets[i] += header_and_tbl;
+    uint32_t header_and_tbl = 16u + (actual_frames + 1u) * 4u;
+    for (uint32_t i = 0; i <= actual_frames; i++) offsets[i] += header_and_tbl;
 
     FILE *fout = fopen(out_path, "wb");
-    if (!fout) { perror("fopen out"); return 1; }
+    if (!fout) { perror("fopen out"); free(offsets); free(payload); return 1; }
     fwrite("BS01", 1, 4, fout);
-    fwrite(&fps, 4, 1, fout);
-    fwrite(&nframes, 4, 1, fout);
+    wr_u32(fout, fps);
+    wr_u32(fout, actual_frames);
     uint8_t meta[4] = { MAX_U, MAX_V, (uint8_t)max_m, 0 };
     fwrite(meta, 1, 4, fout);
-    fwrite(offsets, 4, nframes + 1, fout);
+    for (uint32_t i = 0; i <= actual_frames; i++) wr_u32(fout, offsets[i]);
     fwrite(payload, 1, plen, fout);
     fclose(fout);
 
     fprintf(stderr, "Done! Wrote %s (%zu bytes raw, avg %.1f 2D sine modes/frame, sample IoU=%.3f)\n",
             out_path, (size_t)header_and_tbl + plen,
-            (double)total_modes / (double)nframes,
+            (double)total_modes / (double)actual_frames,
             valid_frames > 0 ? sum_iou / valid_frames : 0.0);
     free(offsets);
     free(payload);

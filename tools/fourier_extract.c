@@ -3,7 +3,7 @@
 //   - Native 512x384 resolution (vs 320x240)
 //   - Exact sub-pixel grayscale-interpolated Marching Squares (eliminates pixel staircases!)
 //   - DFT_N = 1024 arclength samples (zero aliasing up to k = +/-127)
-//   - Up to 160 harmonics on hero contour, 96/56/32 on secondary contours, 28 contours/frame
+//   - Up to 160 harmonics on hero contour, 96/52/28 on secondary contours, 28 contours/frame
 //   - quant14 (v * 8192.0) = 4x finer coefficient resolution in i16!
 //   - Kept harmonics sorted by |k| ascending -> better gzip compression + smooth progressive low-pass scroll!
 #include <stdio.h>
@@ -175,7 +175,7 @@ static void encode_loop_fourier(const Loop *lp, int max_h, EncContour *out) {
         if (k == 0) continue;
         float sr = 0.0f, si = 0.0f;
         for (int j = 0; j < DFT_N; j++) {
-            int idx = (k * j) & (DFT_N - 1);
+            unsigned int idx = ((unsigned int)(k * j)) & (DFT_N - 1u);
             float ca = cos_tbl[idx];
             float sa = -sin_tbl[idx];
             sr += zr[j] * ca - zi[j] * sa;
@@ -296,6 +296,7 @@ static void extract_frame(const uint8_t *gray, uint8_t *bg_white_out, EncContour
         lp->perim = 0.0f;
         int cur = i;
         int start_key = segs[i].a_key;
+        int closed = 0;
         while (cur != -1 && lp->n < 16384) {
             segs[cur].used = 1;
             lp->x[lp->n] = segs[cur].ax;
@@ -304,10 +305,10 @@ static void extract_frame(const uint8_t *gray, uint8_t *bg_white_out, EncContour
             float dy = segs[cur].by - segs[cur].ay;
             lp->perim += sqrtf(dx * dx + dy * dy);
             lp->n++;
-            if (segs[cur].b_key == start_key) break;
+            if (segs[cur].b_key == start_key) { closed = 1; break; }
             cur = find_next_seg(segs[cur].b_key);
         }
-        if (lp->n >= 12 && lp->perim >= 18.0f) {
+        if (closed && lp->n >= 12 && lp->perim >= 18.0f) {
             n_loops++;
         }
     }
@@ -340,12 +341,27 @@ int main(int argc, char **argv) {
     if (!fin) { perror("fopen in"); return 1; }
 
     typedef struct { uint8_t *data; size_t len; } FBuf;
-    FBuf *fbufs = calloc(8192, sizeof(FBuf));
+    size_t fcap = 4096;
+    FBuf *fbufs = (FBuf *)calloc(fcap, sizeof(FBuf));
+    if (!fbufs) { fprintf(stderr, "Error: out of memory\n"); fclose(fin); return 1; }
     uint8_t frame[W * H];
     int n_frames = 0;
     long long total_contours = 0, total_harmonics = 0;
 
-    while (fread(frame, 1, W * H, fin) == W * H && n_frames < 8192) {
+    while (fread(frame, 1, W * H, fin) == W * H) {
+        if ((size_t)n_frames >= fcap) {
+            size_t new_cap = fcap * 2u;
+            FBuf *nb = (FBuf *)realloc(fbufs, new_cap * sizeof(FBuf));
+            if (!nb) {
+                fprintf(stderr, "Error: out of memory growing frame table\n");
+                for (int i = 0; i < n_frames; i++) free(fbufs[i].data);
+                free(fbufs);
+                fclose(fin);
+                return 1;
+            }
+            fbufs = nb;
+            fcap = new_cap;
+        }
         uint8_t bg_white = 0;
         EncContour cs[MAX_KEEP_LOOPS];
         int nc = 0;
@@ -357,7 +373,14 @@ int main(int argc, char **argv) {
             sz += 1 + 4 + cs[i].n_harm * 5;
             total_harmonics += cs[i].n_harm;
         }
-        uint8_t *buf = malloc(sz);
+        uint8_t *buf = (uint8_t *)malloc(sz);
+        if (!buf) {
+            fprintf(stderr, "Error: out of memory allocating frame %d\n", n_frames);
+            for (int i = 0; i < n_frames; i++) free(fbufs[i].data);
+            free(fbufs);
+            fclose(fin);
+            return 1;
+        }
         size_t p = 0;
         buf[p++] = (uint8_t)((bg_white << 7) | (nc & 0x7F));
         for (int i = 0; i < nc; i++) {
@@ -376,8 +399,19 @@ int main(int argc, char **argv) {
     }
     fclose(fin);
 
+    if (n_frames == 0) {
+        fprintf(stderr, "Error: no complete frames read from %s\n", in_path);
+        free(fbufs);
+        return 1;
+    }
+
     FILE *fout = fopen(out_path, "wb");
-    if (!fout) { perror("fopen out"); return 1; }
+    if (!fout) {
+        perror("fopen out");
+        for (int i = 0; i < n_frames; i++) free(fbufs[i].data);
+        free(fbufs);
+        return 1;
+    }
     fwrite("BF01", 1, 4, fout);
     wr_u32(fout, fps);
     wr_u32(fout, n_frames);

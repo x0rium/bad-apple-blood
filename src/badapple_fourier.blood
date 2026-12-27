@@ -1,6 +1,8 @@
-/// BAD APPLE!! — PURE COMPLEX FOURIER SERIES ENGINE (`wasm32-unknown-unknown`)
-/// Evaluates z(θ) = c₀ + Σ c_m · e^(i · k_m · θ) at 512 points x 96 harmonics x 20 contours
-/// via O(1) trigonometric angle-addition recurrence.
+/// BAD APPLE!! — PURE DUAL-MATH + PARTICLE ENGINE (`wasm32-unknown-unknown`)
+/// Evaluates:
+///   1. 1D Complex Fourier Series z(θ) = c₀ + Σ c_m · e^(i · k_m · θ) at 768 pts x 160 harms x 28 contours
+///   2. 2D Real Discrete Sine Transform Φ(x, y) = Σ a_m · sin(π · u_m · x) · sin(π · v_m · y) (96 x 56)
+///   3. 3,200-particle free-fluid physics driven by ∇Φ curl + 1D Fourier contours + floor bounce.
 /// Zero pixels, zero video, zero `unsafe`, zero host imports, zero per-frame heap allocations.
 namespace badapple.fourier
 
@@ -14,10 +16,6 @@ pub const MAX_HARMONICS: u64 = 160u64
 
 // Output vertex buffer: [28 * 768 * 2] f32 = 172,032 bytes (zero-copy Float32Array in JS)
 pub const OUT_PTS_BYTES: u64 = 172032u64
-// Top 12 dominant Fourier harmonics for telemetry/modulation:
-// [12 * 4] f32 = 192 bytes: (freq_k, amp, phase_rad, signed_re)
-pub const MAX_WAVE_HARMS: u64 = 12u64
-pub const OUT_WAVE_BYTES: u64 = 192u64
 
 // ENGINE 2 (BS01): Independent 2D Real Discrete Sine Transform (2D DST-I) Standing-Wave Surface
 // Evaluates Φ(x, y) = Σ a_m · sin(π · u_m · x) · sin(π · v_m · y) directly from raw BS01 modes!
@@ -94,9 +92,6 @@ pub fn bf_max_harmonics() -> u32 { MAX_HARMONICS.to_u32() }
 @export("bf_pts_bytes")
 pub fn bf_pts_bytes() -> u32 { OUT_PTS_BYTES.to_u32() }
 
-@export("bf_wave_bytes")
-pub fn bf_wave_bytes() -> u32 { OUT_WAVE_BYTES.to_u32() }
-
 @export("bf_dst_rows")
 pub fn bf_dst_rows() -> u32 { DST_ROWS.to_u32() }
 
@@ -132,7 +127,7 @@ pub fn bf_inspect(data: [u8]) -> u64 {
     (fps << 32u64) | nframes
 }
 
-/// Evaluates ALL closed Fourier contours for `frame_idx` at 512 points each via O(1) phasor recurrence.
+/// Evaluates ALL closed Fourier contours for `frame_idx` at 768 points each via O(1) phasor recurrence.
 /// Returns packed `(bg_white << 32) | decoded_contour_count`.
 @export("bf_eval_contours")
 @budget(max_heap_allocs: 0)
@@ -212,53 +207,6 @@ pub fn bf_eval_contours(
     }
 
     (bg_white << 32u64) | decoded
-}
-
-/// Extracts the top 12 dominant complex Fourier harmonics `(freq_k, amplitude, phase, re)` of the
-/// hero contour for live parallel sine-wave ribbon visualization (zero heap allocations).
-@export("bf_eval_harmonics")
-@budget(max_heap_allocs: 0)
-pub fn bf_eval_harmonics(
-    data: [u8],
-    mut out_waves: [u8],
-    frame_idx_u32: u32,
-) -> u32 {
-    if data.len() < BF_HEADER_BYTES || out_waves.len() < OUT_WAVE_BYTES { return 0u32 }
-    let nframes = rd_u32(data, 8u64).to_u64()
-    let fi = frame_idx_u32.to_u64()
-    if fi >= nframes { return 0u32 }
-    let tbl_off = BF_HEADER_BYTES + fi * 4u64
-    if tbl_off + 8u64 > data.len() { return 0u32 }
-    let pos = rd_u32(data, tbl_off).to_u64()
-    let end = rd_u32(data, tbl_off + 4u64).to_u64()
-    if pos >= end || end > data.len() { return 0u32 }
-
-    let nc = (data[pos] & 0x7Fu8).to_u64()
-    pos += 1u64
-    if nc == 0u64 || pos + 5u64 > end { return 0u32 }
-
-    let nh = data[pos].to_u64()
-    pos += 5u64 // skip nh + dc_re + dc_im
-    let k_off = pos
-    let re_off = pos + nh
-    let im_off = re_off + nh * 2u64
-    if im_off + nh * 2u64 > end { return 0u32 }
-
-    let inv_scale: f32 = 1.0 / 8192.0
-    let count = if nh < MAX_WAVE_HARMS { nh } else { MAX_WAVE_HARMS }
-    for h in 0..count {
-        let kf = rd_i8(data, k_off + h).to_f32()
-        let cr = rd_i16(data, re_off + h * 2u64).to_f32() * inv_scale
-        let ci_v = rd_i16(data, im_off + h * 2u64).to_f32() * inv_scale
-        let amp = std.f32.sqrt(cr * cr + ci_v * ci_v)
-        let phase = std.f32.atan2(ci_v, cr)
-        let woff = h * 16u64
-        wr_f32(mut out_waves, woff, kf)
-        wr_f32(mut out_waves, woff + 4u64, amp)
-        wr_f32(mut out_waves, woff + 8u64, phase)
-        wr_f32(mut out_waves, woff + 12u64, cr)
-    }
-    count.to_u32()
 }
 
 /// Precomputes the exact orthonormal 2D DST-I sine basis LUTs `sin(π·u·x)` and `sin(π·v·y)` once.
@@ -410,10 +358,17 @@ priv fn xorshift32(s: u32) -> u32 {
 
 @inline
 @budget(max_heap_allocs: 0)
+priv fn clamp_f32_safe(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v >= lo && v <= hi { v } else if v > hi { hi } else if v < lo { lo } else { fallback }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
 priv fn sample_dst_clamped(dst_field: [u8], col_i: i32, row_i: i32) -> f32 {
     let c = if col_i < 0 { 0u64 } else if col_i >= DST_COLS.to_i32() { DST_COLS - 1u64 } else { col_i.to_u64() }
     let r = if row_i < 0 { 0u64 } else if row_i >= DST_ROWS.to_i32() { DST_ROWS - 1u64 } else { row_i.to_u64() }
-    rd_f32(dst_field, (r * DST_COLS + c) * 4u64)
+    let v = rd_f32(dst_field, (r * DST_COLS + c) * 4u64)
+    clamp_f32_safe(v, -2.0, 2.0, 0.0)
 }
 
 /// Initializes all 3,200 free physical particles with staggered organic lifetimes across the silhouette.
@@ -437,20 +392,19 @@ pub fn bf_init_particles(
         let x: f32 = (r0 - 0.5) * 1.8
         let y: f32 = (r1 - 0.5) * 1.3
         if nc > 0u64 {
+            rng = xorshift32(rng)
             let c_idx = if nc <= 1u64 || (i % 10u64) != 0u64 { 0u64 } else { 1u64 + ((i / 10u64) % (nc - 1u64)) }
             let s_idx = (rng.to_u64()) % CURVE_SAMPLES
             let idx = c_idx * CURVE_SAMPLES + s_idx
-            x = rd_f32(pts, idx * 8u64) + (r0 - 0.5) * 0.06
-            y = rd_f32(pts, idx * 8u64 + 4u64) + (r1 - 0.5) * 0.06
+            x = clamp_f32_safe(rd_f32(pts, idx * 8u64) + (r0 - 0.5) * 0.06, -0.995, 0.995, 0.0)
+            y = clamp_f32_safe(rd_f32(pts, idx * 8u64 + 4u64) + (r1 - 0.5) * 0.06, -0.745, 0.748, 0.0)
         }
         let off = i * PART_STRIDE_BYTES
         wr_f32(mut parts, off, x)
         wr_f32(mut parts, off + 4u64, y)
         wr_f32(mut parts, off + 8u64, (r0 - 0.5) * 0.003)
         wr_f32(mut parts, off + 12u64, (r1 - 0.5) * 0.003 - 0.0015)
-        // Store life in 0.0..1.0 (staggered across all 3200 particles so they breathe continuously!)
         wr_f32(mut parts, off + 16u64, r2)
-        // Organic power-law size distribution: mostly fine micro-dust, rare soft luminous bokeh embers!
         let sz = 0.65 + r1 * r1 * 2.15
         let signed_sz = if (i % 3u64) == 0u64 { sz } else { -sz }
         wr_f32(mut parts, off + 20u64, signed_sz)
@@ -458,10 +412,10 @@ pub fn bf_init_particles(
     PART_COUNT.to_u32()
 }
 
-/// Steps all 3,200 FREE physical particles in pure Blood WASM (ZERO tethered dotted lines!):
+/// Steps all 3,200 FREE physical particles in pure Blood WASM (NaN-safe, frame-rate independent):
 ///   - Spawned organically along live 1D Complex Fourier contours & 2D Sine peaks
 ///   - Driven purely by divergence-free 2D DST curl vortices (-∂yΦ, +∂xΦ), gentle thermal wind,
-///     acoustic bass-kick bursts, air drag, and physical stage-floor bouncing at y = 0.750!
+///     acoustic bass-kick bursts, dt-independent drag, and physical floor bounce at y = 0.750!
 @export("bf_step_particles")
 @budget(max_heap_allocs: 0)
 pub fn bf_step_particles(
@@ -477,23 +431,33 @@ pub fn bf_step_particles(
     if parts.len() < PART_BYTES || pts.len() < OUT_PTS_BYTES || dst_field.len() < DST_OUT_BYTES {
         return 0u32
     }
+    let step_dt = clamp_f32_safe(dt, 0.0, 2.0, 0.0)
+    if step_dt <= 0.0001 { return PART_COUNT.to_u32() }
+    let safe_bass = clamp_f32_safe(bass, 0.0, 2.0, 0.0)
+    let safe_kick = clamp_f32_safe(kick, 0.0, 4.0, 0.0)
+
     let nc = if n_contours_u32.to_u64() > MAX_CONTOURS { MAX_CONTOURS } else { n_contours_u32.to_u64() }
-    let step_dt = if dt < 0.2 { 0.2 } else if dt > 2.0 { 2.0 } else { dt }
-    let rng: u32 = xorshift32(tick * 1664525u32 ^ 0x9E37_79B9u32)
-    let time_f: f32 = tick.to_f32() * 0.025
+    // Explicit 64-bit multiply-mask avoids u32 overflow trap at tick >= 2581 (~43s at 60 FPS)!
+    let seed_u32 = (((tick.to_u64() * 1664525u64) & 0xFFFFFFFFu64).to_u32()) ^ 0x9E37_79B9u32
+    let rng: u32 = xorshift32(seed_u32)
+    let time_f: f32 = (tick % 100000u32).to_f32() * 0.025
+    // Frame-rate independent drag: matches 0.962 at 60 Hz (step_dt = 1.0) across 30/60/120/240 Hz
+    let drag: f32 = 1.0 / (1.0 + 0.0395 * step_dt)
+    let max_col_f: f32 = (DST_COLS - 1u64).to_f32()
+    let max_row_f: f32 = (DST_ROWS - 1u64).to_f32()
 
     for i in 0..PART_COUNT {
         let off = i * PART_STRIDE_BYTES
         let x = rd_f32(parts, off)
         let y = rd_f32(parts, off + 4u64)
-        let vx = rd_f32(parts, off + 8u64)
-        let vy = rd_f32(parts, off + 12u64)
+        let vx = clamp_f32_safe(rd_f32(parts, off + 8u64), -0.25, 0.25, 0.0)
+        let vy = clamp_f32_safe(rd_f32(parts, off + 12u64), -0.25, 0.25, 0.0)
         let life = rd_f32(parts, off + 16u64)
         let sz = rd_f32(parts, off + 20u64)
 
-        // Sample Engine 2 (2D DST) field Φ(x, y) & gradient ∇Φ
-        let u_grid = (x + 1.0) * 0.5 * (DST_COLS - 1u64).to_f32()
-        let v_grid = (y + 0.75) * (1.0 / 1.5) * (DST_ROWS - 1u64).to_f32()
+        // Clamp grid coords strictly in f32 BEFORE .to_i32() -> impossible to trigger WASM i32.trunc_f32_s trap!
+        let u_grid = clamp_f32_safe((x + 1.0) * 0.5 * max_col_f, 0.0, max_col_f, 0.0)
+        let v_grid = clamp_f32_safe((y + 0.75) * (1.0 / 1.5) * max_row_f, 0.0, max_row_f, 0.0)
         let ci = u_grid.to_i32()
         let ri = v_grid.to_i32()
         let phi = sample_dst_clamped(dst_field, ci, ri)
@@ -501,69 +465,74 @@ pub fn bf_step_particles(
         let gy = (sample_dst_clamped(dst_field, ci, ri + 1) - sample_dst_clamped(dst_field, ci, ri - 1)) * 0.5
 
         // Pure divergence-free 2D Sine curl flow (-∂yΦ, +∂xΦ) + gentle laminar ambient breeze + thermal updraft
-        let curl_gain: f32 = 0.0085 + bass * 0.013
-        let breeze_x: f32 = std.f32.sin(y * 3.8 + time_f) * 0.00018
-        let breeze_y: f32 = std.f32.cos(x * 3.2 - time_f * 0.8) * 0.00012 - 0.00022
+        let curl_gain: f32 = 0.0085 + safe_bass * 0.013
+        let safe_x = clamp_f32_safe(x, -1.5, 1.5, 0.0)
+        let safe_y = clamp_f32_safe(y, -1.5, 1.5, 0.0)
+        let breeze_x: f32 = std.f32.sin(safe_y * 3.8 + time_f) * 0.00018
+        let breeze_y: f32 = std.f32.cos(safe_x * 3.2 - time_f * 0.8) * 0.00012 - 0.00022
         let ax: f32 = -gy * curl_gain + breeze_x
         let ay: f32 = gx * curl_gain + breeze_y
 
-        // Gentle cohesion inside the 2D Sine silhouette so some dust swirls warmly inside the body
         if phi > 0.25 && (i & 1u64) == 0u64 {
             ax = ax + gx * 0.0035
             ay = ay + gy * 0.0035
         }
 
-        // Organic bass-drop acoustic expansion impulse
-        if kick > 0.05 {
+        if safe_kick > 0.05 {
             rng = xorshift32(rng)
             let ang = (rng & 0x3FFu32).to_f32() * (TAU / 1024.0)
-            let mag = kick * (0.006 + ((rng >> 10u32) & 0xFFu32).to_f32() / 255.0 * 0.014)
+            let mag = safe_kick * (0.006 + ((rng >> 10u32) & 0xFFu32).to_f32() / 255.0 * 0.014)
             ax = ax + std.f32.cos(ang) * mag
             ay = ay + std.f32.sin(ang) * mag
         }
 
-        // Silky air drag & Euler integration
-        vx = (vx + ax * step_dt) * 0.962
-        vy = (vy + ay * step_dt) * 0.962
+        vx = (vx + ax * step_dt) * drag
+        vy = (vy + ay * step_dt) * drag
         x = x + vx * step_dt
         y = y + vy * step_dt
 
-        // Smooth natural life decay (faster when drifting far outside the silhouette)
+        // Physical bounce on the glossy gallery stage floor BEFORE OOB check!
+        if y > 0.750 {
+            y = 0.750
+            vy = if vy > 0.0 { -vy * 0.42 } else { vy }
+            vx = vx * 0.86
+        }
+
         let decay: f32 = if phi > 0.35 { 0.009 } else { 0.015 }
         life = life - decay * step_dt
 
-        let oob = x < -1.005 || x > 1.005 || y < -0.752 || y > 0.76
-        if life <= 0.0 || oob {
+        // Positive bounds test: catches NaN/Inf AND true out-of-bounds particles cleanly!
+        let in_bounds = x >= -1.005 && x <= 1.005 && y >= -0.752 && y <= 0.755
+        if !(life > 0.0) || !in_bounds {
             rng = xorshift32(rng)
             let r0 = (rng & 0xFFFFu32).to_f32() / 65535.0
             rng = xorshift32(rng)
             let r1 = (rng & 0xFFFFu32).to_f32() / 65535.0
             rng = xorshift32(rng)
             let r2 = (rng & 0xFFFFu32).to_f32() / 65535.0
+            rng = xorshift32(rng)
 
             if nc > 0u64 {
-                // Spawn organically on the live 1D Complex Fourier silhouette (90% hero contour 0)
                 let c_idx = if nc <= 1u64 || (rng % 10u32) != 0u32 { 0u64 } else { 1u64 + ((rng / 10u32).to_u64() % (nc - 1u64)) }
-                let s_idx = (rng.to_u64() * 13u64 + i * 31u64) % CURVE_SAMPLES
+                rng = xorshift32(rng)
+                let s_idx = (rng.to_u64() + i * 31u64) % CURVE_SAMPLES
                 let s_next = (s_idx + 1u64) % CURVE_SAMPLES
                 let base = c_idx * CURVE_SAMPLES * 8u64
                 let px0 = rd_f32(pts, base + s_idx * 8u64)
                 let py0 = rd_f32(pts, base + s_idx * 8u64 + 4u64)
                 let px1 = rd_f32(pts, base + s_next * 8u64)
                 let py1 = rd_f32(pts, base + s_next * 8u64 + 4u64)
-                // Random sub-segment interpolation + organic scatter so NO beads ever line up!
                 let tx = px0 + (px1 - px0) * r0
                 let ty = py0 + (py1 - py0) * r0
-                // Local contour tangent -> gentle tangential drift + tiny outward scatter
                 let tdx = px1 - px0
                 let tdy = py1 - py0
                 let tlen = std.f32.sqrt(tdx * tdx + tdy * tdy + 0.00001)
                 let nx = -tdy / tlen
                 let ny = tdx / tlen
                 let scatter = (r1 - 0.5) * 0.032
-                x = tx + nx * scatter + (r2 - 0.5) * 0.016
-                y = ty + ny * scatter + (r0 - 0.5) * 0.016
-                let spd = 0.0018 + r2 * 0.0045 + bass * 0.004
+                x = clamp_f32_safe(tx + nx * scatter + (r2 - 0.5) * 0.016, -0.995, 0.995, 0.0)
+                y = clamp_f32_safe(ty + ny * scatter + (r0 - 0.5) * 0.016, -0.745, 0.748, 0.0)
+                let spd = 0.0018 + r2 * 0.0045 + safe_bass * 0.004
                 vx = (tdx / tlen) * spd * 0.65 + nx * (r1 - 0.45) * spd
                 vy = (tdy / tlen) * spd * 0.65 + ny * (r1 - 0.45) * spd - 0.0018
             } else {
@@ -573,13 +542,6 @@ pub fn bf_step_particles(
                 vy = -0.002
             }
             life = 0.72 + r2 * 0.28
-        }
-
-        // Physical bounce on the glossy gallery stage floor (y = 0.750)
-        if y > 0.750 {
-            y = 0.750
-            vy = if vy > 0.0 { -vy * 0.42 } else { vy }
-            vx = vx * 0.86
         }
 
         wr_f32(mut parts, off, x)
@@ -597,7 +559,6 @@ pub fn root(flag: u32) -> u32 {
     if flag == 0xBF01_2026u32 {
         let one: [u8; 1] = [0u8]
         let pts: [u8; 1] = [0u8]
-        let wav: [u8; 1] = [0u8]
         let lut: [u8; 1] = [0u8]
         let scr: [u8; 1] = [0u8]
         let fld: [u8; 1] = [0u8]
@@ -605,7 +566,6 @@ pub fn root(flag: u32) -> u32 {
         let _ = bf_curve_samples()
         let _ = bf_max_harmonics()
         let _ = bf_pts_bytes()
-        let _ = bf_wave_bytes()
         let _ = bf_dst_rows()
         let _ = bf_dst_cols()
         let _ = bf_dst_lut_bytes()
@@ -614,8 +574,7 @@ pub fn root(flag: u32) -> u32 {
         let _ = bf_part_count()
         let _ = bf_part_bytes()
         let _ = bf_inspect(one)
-        let _ = bf_eval_contours(one, mut pts, 0u32, 96u32)
-        let _ = bf_eval_harmonics(one, mut wav, 0u32)
+        let _ = bf_eval_contours(one, mut pts, 0u32, 160u32)
         let _ = bf_dst_init_lut(mut lut)
         let _ = bf_dst_inspect(one)
         let _ = bf_dst_eval_surface(one, lut, mut scr, mut fld, 0u32, 72u32)

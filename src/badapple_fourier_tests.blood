@@ -1,10 +1,29 @@
 namespace badapple.fourier.tests
 
+priv fn read_f32_le(b: [u8], off: u64) -> f32 {
+    let bits = b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+    std.f32.from_bits(bits)
+}
+
+priv fn write_f32_le(mut b: [u8], off: u64, v: f32) {
+    let bits = v.to_bits()
+    b[off] = (bits & 0xFFu32).to_u8()
+    b[off + 1u64] = ((bits >> 8u32) & 0xFFu32).to_u8()
+    b[off + 2u64] = ((bits >> 16u32) & 0xFFu32).to_u8()
+    b[off + 3u64] = ((bits >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn abs_f32(v: f32) -> f32 {
+    if v < 0.0 { -v } else { v }
+}
+
 test "bf_inspect rejects invalid magic and accepts valid header" {
     let bad: [u8; 16] = [0u8; 16]
     assert(badapple.fourier.bf_inspect(bad) == 0u64)
 
-    // Valid BF01 header: fps = 20, nframes = 1, offset table (8 bytes) = 20 bytes total
     let good: [u8; 20] = [
         0x42u8, 0x46u8, 0x30u8, 0x31u8,
         20u8, 0u8, 0u8, 0u8,
@@ -21,7 +40,6 @@ test "bf_dst_inspect validates BS01 header" {
     let bad: [u8; 16] = [0u8; 16]
     assert(badapple.fourier.bf_dst_inspect(bad) == 0u64)
 
-    // Valid BS01 header (16 bytes) + 2 offsets (8 bytes) = 24 bytes
     let good: [u8; 24] = [
         0x42u8, 0x53u8, 0x30u8, 0x31u8,
         20u8, 0u8, 0u8, 0u8,
@@ -35,7 +53,7 @@ test "bf_dst_inspect validates BS01 header" {
     assert((info & 0xFFFFFFFFu64) == 1u64)
 }
 
-test "exported buffer sizes match dual-math geometry" {
+test "exported buffer sizes match dual-math and particle geometry" {
     assert(badapple.fourier.bf_curve_samples() == 768u32)
     assert(badapple.fourier.bf_max_harmonics() == 160u32)
     assert(badapple.fourier.bf_pts_bytes() == 172032u32)
@@ -44,4 +62,106 @@ test "exported buffer sizes match dual-math geometry" {
     assert(badapple.fourier.bf_dst_out_bytes() == 21504u32)
     assert(badapple.fourier.bf_part_count() == 3200u32)
     assert(badapple.fourier.bf_part_bytes() == 76800u32)
+}
+
+test "bf_eval_contours reconstructs exact complex circle z(theta) = 0.5*e^(i*theta)" {
+    // 1 frame, bg_white = 1, nc = 1, nh = 1, dc = (0, 0), k = +1, c = (4096/8192 = 0.5, 0)
+    // Header (12) + Offsets (8) = 20; Frame payload: flags(1) + nh(1) + dc(4) + k(1) + re(2) + im(2) = 11 -> total 31 bytes
+    let bf: [u8; 31] = [
+        0x42u8, 0x46u8, 0x30u8, 0x31u8,
+        20u8, 0u8, 0u8, 0u8,
+        1u8, 0u8, 0u8, 0u8,
+        20u8, 0u8, 0u8, 0u8,
+        31u8, 0u8, 0u8, 0u8,
+        0x81u8,                 // bg_white = 1, nc = 1
+        1u8,                    // nh = 1
+        0u8, 0u8, 0u8, 0u8,     // dc_re = 0, dc_im = 0
+        1u8,                    // k = +1
+        0x00u8, 0x10u8,         // re = 4096 (0.5)
+        0x00u8, 0x00u8,         // im = 0
+    ]
+    let pts: [u8; 172032] = [0u8; 172032]
+    let packed = badapple.fourier.bf_eval_contours(bf, mut pts, 0u32, 160u32)
+    assert(((packed >> 32u64) & 1u64) == 1u64)
+    assert((packed & 0xFFFFFFFFu64) == 1u64)
+
+    // Sample 0 (theta = 0): (0.5, 0.0)
+    assert(abs_f32(read_f32_le(pts, 0u64) - 0.5) < 0.001)
+    assert(abs_f32(read_f32_le(pts, 4u64)) < 0.001)
+    // Sample 192 (theta = pi/2): (0.0, 0.5)
+    assert(abs_f32(read_f32_le(pts, 192u64 * 8u64)) < 0.002)
+    assert(abs_f32(read_f32_le(pts, 192u64 * 8u64 + 4u64) - 0.5) < 0.002)
+    // Sample 384 (theta = pi): (-0.5, 0.0)
+    assert(abs_f32(read_f32_le(pts, 384u64 * 8u64) + 0.5) < 0.002)
+    assert(abs_f32(read_f32_le(pts, 384u64 * 8u64 + 4u64)) < 0.002)
+    // Out-of-range frame returns 0 safely
+    assert(badapple.fourier.bf_eval_contours(bf, mut pts, 99u32, 160u32) == 0u64)
+}
+
+test "bf_dst_eval_surface reconstructs exact 2D sine eigenmode sin(pi*x)*sin(pi*y)" {
+    // 1 frame, bg_white = 0, keep = 1, scale_q = 4096 (1.0), u=1, v=1, a=127 (1.0)
+    // Header (16) + Offsets (8) = 24; Payload: flags_m(1) + scale_q(2) + u(1) + v(1) + a(1) = 6 -> total 30 bytes
+    let bs: [u8; 30] = [
+        0x42u8, 0x53u8, 0x30u8, 0x31u8,
+        20u8, 0u8, 0u8, 0u8,
+        1u8, 0u8, 0u8, 0u8,
+        40u8, 32u8, 48u8, 0u8,
+        24u8, 0u8, 0u8, 0u8,
+        30u8, 0u8, 0u8, 0u8,
+        1u8,                    // bg_white = 0, keep = 1
+        0x00u8, 0x10u8,         // scale_q = 4096 -> scale = 1.0/127.0
+        1u8,                    // u = 1
+        1u8,                    // v = 1
+        127u8,                  // a = +127 -> amp = 1.0
+    ]
+    let lut: [u8; 22528] = [0u8; 22528]
+    let scr: [u8; 12288] = [0u8; 12288]
+    let fld: [u8; 21504] = [0u8; 21504]
+
+    assert(badapple.fourier.bf_dst_init_lut(mut lut) == 1u32)
+    let packed = badapple.fourier.bf_dst_eval_surface(bs, lut, mut scr, mut fld, 0u32, 72u32)
+    assert((packed & 0xFFFFFFFFu64) == 1u64)
+
+    // Near center (row = 27, col = 48): sin(pi * 28/57) * sin(pi * 49/97) ~= 0.999
+    let center = read_f32_le(fld, (27u64 * 96u64 + 48u64) * 4u64)
+    assert(center > 0.99 && center < 1.01)
+    // Near corner (row = 0, col = 0): sin(pi/57)*sin(pi/97) ~= 0.0018
+    let corner = read_f32_le(fld, 0u64)
+    assert(corner > 0.0 && corner < 0.01)
+}
+
+test "bf_step_particles survives NaN inputs, large ticks (>43s), and floor bounce" {
+    let pts: [u8; 172032] = [0u8; 172032]
+    let fld: [u8; 21504] = [0u8; 21504]
+    let prt: [u8; 76800] = [0u8; 76800]
+
+    assert(badapple.fourier.bf_init_particles(pts, 1u32, mut prt) == 3200u32)
+
+    // Poison particle 0 with NaN and particle 1 with downward velocity right at the floor
+    let nan_val = std.f32.from_bits(0x7FC0_0000u32)
+    write_f32_le(mut prt, 0u64, nan_val)
+    write_f32_le(mut prt, 4u64, nan_val)
+    write_f32_le(mut prt, 24u64, 0.0)
+    write_f32_le(mut prt, 28u64, 0.745)
+    write_f32_le(mut prt, 32u64, 0.0)
+    write_f32_le(mut prt, 36u64, 0.05) // strong downward velocity -> must bounce instead of dying!
+    write_f32_le(mut prt, 40u64, 0.8)
+
+    // Step with tick = 50000 (past old 43s u32 overflow!) and extreme bass/kick
+    assert(badapple.fourier.bf_step_particles(pts, 1u32, fld, mut prt, 1.0, 1.5, 2.0, 50000u32) == 3200u32)
+
+    // Particle 0 must have respawned cleanly to finite coordinates!
+    let p0x = read_f32_le(prt, 0u64)
+    let p0y = read_f32_le(prt, 4u64)
+    assert(p0x >= -1.01 && p0x <= 1.01)
+    assert(p0y >= -0.76 && p0y <= 0.76)
+
+    // Particle 1 must have bounced off floor (y == 0.750, vy <= 0.0)
+    let p1y = read_f32_le(prt, 28u64)
+    let p1vy = read_f32_le(prt, 36u64)
+    assert(p1y <= 0.751 && p1vy <= 0.0)
+
+    // Stepping with dt = NaN or dt = 0 must not trap or corrupt particles
+    assert(badapple.fourier.bf_step_particles(pts, 1u32, fld, mut prt, nan_val, nan_val, nan_val, 60000u32) == 3200u32)
+    assert(badapple.fourier.bf_step_particles(pts, 1u32, fld, mut prt, 0.0, 0.0, 0.0, 60001u32) == 3200u32)
 }
