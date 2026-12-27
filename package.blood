@@ -1,0 +1,12 @@
+/// Freestanding WebAssembly (`wasm32-unknown-unknown`) Dual-Math Engine for BAD APPLE!!
+/// Parallel 1D Complex Boundary Fourier Series (BF01) + 2D Real Discrete Sine Transform (BS01).
+/// Zero `unsafe`, zero host imports, zero per-frame heap allocations.
+Package {
+    name: "bad-apple-blood"
+    version: "1.0.0"
+    src: "src"
+    entry: "badapple.fourier.root"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bf_*"] }
+}

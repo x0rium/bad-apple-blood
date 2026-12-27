@@ -1,0 +1,11 @@
+.DS_Store
+.blood/
+assets/
+previews/
+*.o
+*.obj
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp

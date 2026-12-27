@@ -1,0 +1,45 @@
+namespace badapple.fourier.tests
+
+test "bf_inspect rejects invalid magic and accepts valid header" {
+    let bad: [u8; 16] = [0u8; 16]
+    assert(badapple.fourier.bf_inspect(bad) == 0u64)
+
+    // Valid BF01 header: fps = 20, nframes = 1, offset table (8 bytes) = 20 bytes total
+    let good: [u8; 20] = [
+        0x42u8, 0x46u8, 0x30u8, 0x31u8,
+        20u8, 0u8, 0u8, 0u8,
+        1u8, 0u8, 0u8, 0u8,
+        20u8, 0u8, 0u8, 0u8,
+        20u8, 0u8, 0u8, 0u8,
+    ]
+    let info = badapple.fourier.bf_inspect(good)
+    assert((info >> 32u64) == 20u64)
+    assert((info & 0xFFFFFFFFu64) == 1u64)
+}
+
+test "bf_dst_inspect validates BS01 header" {
+    let bad: [u8; 16] = [0u8; 16]
+    assert(badapple.fourier.bf_dst_inspect(bad) == 0u64)
+
+    // Valid BS01 header (16 bytes) + 2 offsets (8 bytes) = 24 bytes
+    let good: [u8; 24] = [
+        0x42u8, 0x53u8, 0x30u8, 0x31u8,
+        20u8, 0u8, 0u8, 0u8,
+        1u8, 0u8, 0u8, 0u8,
+        40u8, 32u8, 48u8, 0u8,
+        24u8, 0u8, 0u8, 0u8,
+        24u8, 0u8, 0u8, 0u8,
+    ]
+    let info = badapple.fourier.bf_dst_inspect(good)
+    assert((info >> 32u64) == 20u64)
+    assert((info & 0xFFFFFFFFu64) == 1u64)
+}
+
+test "exported buffer sizes match dual-math geometry" {
+    assert(badapple.fourier.bf_curve_samples() == 768u32)
+    assert(badapple.fourier.bf_max_harmonics() == 160u32)
+    assert(badapple.fourier.bf_pts_bytes() == 172032u32)
+    assert(badapple.fourier.bf_dst_rows() == 56u32)
+    assert(badapple.fourier.bf_dst_cols() == 96u32)
+    assert(badapple.fourier.bf_dst_out_bytes() == 21504u32)
+}
